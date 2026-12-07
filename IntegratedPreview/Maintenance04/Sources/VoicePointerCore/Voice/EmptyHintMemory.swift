@@ -92,6 +92,30 @@ public struct EmptyHintMemory: Sendable {
         return true
     }
 
+    /// Pure check for external dictation (Doubao): a plausible short value at caret 0:0 vanished
+    /// completely when non-empty text landed instead of remaining beside the new text.
+    /// Callers bind the unconfirmed candidate to the specific AX element rather than process-wide memory
+    /// until the exact same string reappears after a send on that same element.
+    public static func isExternalHintCandidate(original: String?, selection: NSRange?) -> Bool {
+        guard let original, let selection,
+              selection.location == 0, selection.length == 0,
+              Self.plausible(original)
+        else { return false }
+        return true
+    }
+
+    public static func isExternalVanished(
+        original: String?, selection: NSRange?, observed: String
+    ) -> Bool {
+        guard isExternalHintCandidate(original: original, selection: selection),
+              let original,
+              !ComposerTextNormalizer.isBlank(observed),
+              observed != original,
+              !observed.contains(original)
+        else { return false }
+        return true
+    }
+
     private mutating func matches(_ text: String, processIdentifier: pid_t, bundleIdentifier: String?) -> Bool {
         if known[processIdentifier] == text { return true }
         let seeded = bundleIdentifier.flatMap { Self.seeds[$0] }?.contains(text) ?? false

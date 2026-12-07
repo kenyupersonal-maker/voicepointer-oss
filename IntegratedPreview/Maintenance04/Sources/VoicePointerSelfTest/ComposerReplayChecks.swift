@@ -29,6 +29,11 @@ enum ComposerReplayChecks {
         var nilValueReadOnce = false, nilValueReadCount = 0 // One fake AX nil read, not a real target.
         var swallowNextReturn = false
         var appendLineBreakOnReturn = false
+        var emptyHintAfterReturn: String?
+        var replayFocusedElementID: Int32?
+        var postReturnSelectionReadableLimit: Int?
+        var postReturnSelectionReads = 0
+        var hasPostedReturn = false
         var replayHasFocusedElement = true, replayEditable = true
         var replayRole: String? = "AXTextArea"
         var replaySubrole: String?
@@ -55,6 +60,7 @@ enum ComposerReplayChecks {
             }
             switch attribute {
             case "ReplayNoFocusedElement": return NSNumber(value: !replayHasFocusedElement)
+            case "ReplayFocusedElementID": return replayFocusedElementID.map { NSNumber(value: $0) }
             case "ReplayRoleUnreadable": return NSNumber(value: replayRole == nil)
             case kAXRoleAttribute: return replayRole.map { $0 as CFString }
             case kAXSubroleAttribute:
@@ -72,6 +78,10 @@ enum ComposerReplayChecks {
                 guard NSMaxRange(selection) <= content.utf16.count else { return nil }
                 return (content as NSString).substring(with: selection) as CFString
             case kAXSelectedTextRangeAttribute:
+                if hasPostedReturn, let limit = postReturnSelectionReadableLimit {
+                    postReturnSelectionReads += 1
+                    if postReturnSelectionReads > limit { return nil }
+                }
                 var range = CFRange(location: selection.location, length: selection.length)
                 return AXValueCreate(.cfRange, &range)
             default: return nil
@@ -106,7 +116,13 @@ enum ComposerReplayChecks {
                     selection = NSRange(location: content.utf16.count, length: 0)
                     return true
                 }
-                content = ""; tail = chromium ? "\n" : ""
+                if let emptyHintAfterReturn {
+                    content = emptyHintAfterReturn; tail = ""
+                } else {
+                    content = ""; tail = chromium ? "\n" : ""
+                }
+                hasPostedReturn = true
+                postReturnSelectionReads = 0
                 selection = NSRange(location: 0, length: 0)
                 return true
             }
@@ -1277,6 +1293,359 @@ enum ComposerReplayChecks {
             let outcome = await executor.deliver(text: "unexpected\n", action: .stop, session: await begin(executor))
             record(55, outcome == .deliveryFailed && editor.writes == 0 && editor.returns == 0 &&
                    editor.content == "fixture-no-submit", editor)
+        }
+        // 62: Doubao (reserveInlineDraft: false) never reads or blocks on the clipboard even in Chromium editors.
+        do {
+            let editor = Editor("doubao text", native: false, bundleIdentifierOverride: "com.github.Electron")
+            defer { editor.dispose() }
+            let readerCalled = OperationCancellationToken()
+            editor.clipboard.snapshotReaderForTesting = { _, _, _ in
+                readerCalled.cancel()
+                return .failure(NSError(domain: "test", code: 1))
+            }
+            let executor = MacOSComposerActionExecutor(testReplayIO: editor)
+            let startResult = await executor.beginSession(
+                cancellationToken: OperationCancellationToken(),
+                target: nil,
+                reserveInlineDraft: false,
+                onTargetInvalidated: {}
+            )
+            let started: Bool
+            if case .ready(let token) = startResult {
+                executor.cancel(session: token)
+                started = true
+            } else { started = false }
+            editor.clipboard.snapshotReaderForTesting = nil
+            record(62, started && !readerCalled.isCancelled, editor)
+        }
+        // 63: Doubao two-gesture workflow learns an Electron AXValue placeholder even when Doubao lands
+        // AFTER the 250ms stop observation, and then avoids empty-box double Return on subsequent sends.
+        do {
+            let hint = "给房间发消息，支持 @claude / @codex / @agy，回车直接发送……"
+            let editor = Editor(hint, selection: NSRange(location: 0, length: 0), native: false,
+                                bundleIdentifierOverride: "com.github.Electron")
+            defer { editor.dispose() }
+            editor.tail = ""
+            editor.emptyHintAfterReturn = hint
+            let executor = MacOSComposerActionExecutor(testReplayIO: editor)
+            defer { GestureSpeechActivity.shared.beginGesture() }
+
+            // Gesture 1: speak into empty placeholder box; observeDoubaoReference runs at +250ms BEFORE
+            // Doubao commits text (content is still `hint`), then Doubao commits late before Gesture 2.
+            let g1Result = await executor.beginSession(
+                cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+            )
+            var ok = false
+            if case .ready(let g1) = g1Result {
+                _ = await executor.observeDoubaoReference(for: g1)
+                let stopOutcome = await executor.perform(.stop, session: g1)
+                editor.content = "OK，我关掉了"
+                editor.selection = NSRange(location: editor.content.utf16.count, length: 0)
+                ok = stopOutcome == .kept
+            }
+
+            // Gesture 2: quick swipe up to send on the same element; late commit is noticed at session start,
+            // Return restores placeholder at caret 0:0 -> recognized as .sent & promoted.
+            if ok, case .ready(let g2) = await executor.beginSession(
+                cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+            ) {
+                GestureSpeechActivity.shared.beginGesture()
+                GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                let sendOutcome = await executor.perform(.send, session: g2)
+                ok = sendOutcome == .sent && editor.returns == 1 && editor.content == hint
+            } else { ok = false }
+
+            // Gesture 3: empty box showing the learned placeholder (e.g. attachment-only send) posts
+            // at most one Return and returns silent .sendUnconfirmed, never retrying a second Return or .sendStillPresent.
+            if ok, case .ready(let g3) = await executor.beginSession(
+                cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+            ) {
+                GestureSpeechActivity.shared.beginGesture()
+                GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                let emptySend = await executor.perform(.send, session: g3)
+                ok = emptySend == .sendUnconfirmed && editor.returns == 2
+            } else { ok = false }
+            record(63, ok, editor)
+        }
+        // 64: Cross-field isolation BEFORE AND AFTER confirmation: even after Field A confirms and
+        // learns "明天发" as its placeholder, Field B in the same process must never report "明天发" as
+        // .sent or skip swallowed-Return retry when Field B holds "明天发" as a real draft.
+        do {
+            let draft = "明天发"
+            let editor = Editor(draft, selection: NSRange(location: 0, length: 0), native: false,
+                                bundleIdentifierOverride: "com.github.Electron")
+            defer { editor.dispose() }
+            editor.tail = ""
+            editor.replayFocusedElementID = 999_998 // Field A
+            let executor = MacOSComposerActionExecutor(testReplayIO: editor)
+            defer { GestureSpeechActivity.shared.beginGesture() }
+
+            // Field A Gesture 1: "明天发" vanishes when Doubao writes "好的".
+            var ok = false
+            if case .ready(let g1) = await executor.beginSession(
+                cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+            ) {
+                editor.content = "好的"
+                editor.selection = NSRange(location: editor.content.utf16.count, length: 0)
+                _ = await executor.observeDoubaoReference(for: g1)
+                ok = await executor.perform(.stop, session: g1) == .kept
+            }
+
+            // Field A Gesture 2: Send confirms and learns "明天发" strictly for Field A.
+            if ok {
+                editor.emptyHintAfterReturn = draft
+                if case .ready(let g2) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                    let sendA = await executor.perform(.send, session: g2)
+                    ok = sendA == .sent && editor.returns == 1
+                } else { ok = false }
+            }
+
+            // Switch to Field B in the same process: Return turns "别的内容" into "明天发" -> must NOT confirm as .sent.
+            if ok {
+                editor.replayFocusedElementID = 999_996 // Field B
+                editor.content = "别的内容"
+                editor.selection = NSRange(location: editor.content.utf16.count, length: 0)
+                editor.emptyHintAfterReturn = draft
+                if case .ready(let g3) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                    let sendB = await executor.perform(.send, session: g3)
+                    ok = sendB == .sendUnconfirmed && editor.returns == 2
+                } else { ok = false }
+            }
+            // Field B holding "明天发" at caret 0:0 with swallowed first Return must STILL run swallowed-Return retry.
+            if ok {
+                editor.emptyHintAfterReturn = nil
+                editor.content = draft
+                editor.selection = NSRange(location: 0, length: 0)
+                editor.swallowNextReturn = true
+                if case .ready(let g4) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                    let sendRealDraft = await executor.perform(.send, session: g4)
+                    ok = sendRealDraft == .sent && editor.returns == 4
+                } else { ok = false }
+            }
+            // Back to Field A holding "明天发" at caret 0:0 -> Field A still recognizes its own learned empty hint.
+            if ok {
+                editor.replayFocusedElementID = 999_998 // Field A
+                editor.emptyHintAfterReturn = draft
+                editor.content = draft
+                editor.tail = ""
+                editor.selection = NSRange(location: 0, length: 0)
+                editor.swallowNextReturn = true
+                if case .ready(let g5) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                    let emptyA = await executor.perform(.send, session: g5)
+                    ok = emptyA == .sendUnconfirmed && editor.returns == 5
+                } else { ok = false }
+            }
+            record(64, ok, editor)
+        }
+        // 65: Doubao candidate promotion requires two consecutive readable caret-0:0 samples after Return;
+        // unreadable caret or a 1-sample flicker must neither confirm .sent nor promote the candidate.
+        do {
+            let hint = "给房间发消息，回车发送"
+            let editor = Editor(hint, selection: NSRange(location: 0, length: 0), native: false,
+                                bundleIdentifierOverride: "com.github.Electron")
+            defer { editor.dispose() }
+            editor.tail = ""
+            editor.replayFocusedElementID = 999_994
+            let executor = MacOSComposerActionExecutor(testReplayIO: editor)
+            defer { GestureSpeechActivity.shared.beginGesture() }
+
+            var ok = false
+            // Gesture 1: candidate observed vanishing.
+            if case .ready(let g1) = await executor.beginSession(
+                cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+            ) {
+                editor.content = "第一句"
+                editor.selection = NSRange(location: editor.content.utf16.count, length: 0)
+                _ = await executor.observeDoubaoReference(for: g1)
+                ok = await executor.perform(.stop, session: g1) == .kept
+            }
+            // Gesture 2: post-Return caret unreadable (0 readable samples) -> must NOT confirm or learn.
+            if ok {
+                editor.emptyHintAfterReturn = hint
+                editor.postReturnSelectionReadableLimit = 0
+                if case .ready(let g2) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                    let sendNilCaret = await executor.perform(.send, session: g2)
+                    ok = sendNilCaret == .sendUnconfirmed && editor.returns == 1
+                } else { ok = false }
+            }
+            // Gesture 3: 1-sample caret-0:0 flicker (sample 1 reads 0:0, sample 2+ reads nil) -> must NOT confirm or learn.
+            if ok {
+                editor.hasPostedReturn = false
+                editor.content = "第二句"
+                editor.selection = NSRange(location: editor.content.utf16.count, length: 0)
+                editor.emptyHintAfterReturn = hint
+                editor.postReturnSelectionReadableLimit = 1
+                if case .ready(let g3) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                    let sendOneSample = await executor.perform(.send, session: g3)
+                    ok = sendOneSample == .sendUnconfirmed && editor.returns == 2
+                } else { ok = false }
+            }
+            // Gesture 4: verify candidate was never learned into externalHints (swallowed Return still retries).
+            if ok {
+                editor.hasPostedReturn = false
+                editor.postReturnSelectionReadableLimit = nil
+                editor.emptyHintAfterReturn = nil
+                editor.content = hint
+                editor.selection = NSRange(location: 0, length: 0)
+                editor.swallowNextReturn = true
+                if case .ready(let g4) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                    let sendUnlearned = await executor.perform(.send, session: g4)
+                    ok = sendUnlearned == .sent && editor.returns == 4
+                } else { ok = false }
+            }
+            record(65, ok, editor)
+        }
+        // 66: Single-gesture Doubao send ("speak and swipe up") also keeps learned placeholders strictly
+        // element-scoped and requires two consecutive readable caret-0:0 samples before confirmation.
+        do {
+            let draft = "明天发"
+            let editor = Editor(draft, selection: NSRange(location: 0, length: 0), native: false,
+                                bundleIdentifierOverride: "com.github.Electron")
+            defer { editor.dispose() }
+            editor.tail = ""
+            editor.replayFocusedElementID = 999_992 // Field A
+            let executor = MacOSComposerActionExecutor(testReplayIO: editor)
+            defer { GestureSpeechActivity.shared.beginGesture() }
+
+            var ok = false
+            // Gesture 1: single-gesture speak-and-send in Field A learns "明天发" strictly for Field A.
+            if case .ready(let g1) = await executor.beginSession(
+                cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+            ) {
+                editor.content = "好的"
+                editor.selection = NSRange(location: editor.content.utf16.count, length: 0)
+                editor.emptyHintAfterReturn = draft
+                GestureSpeechActivity.shared.beginGesture()
+                GestureSpeechActivity.shared.recordCapture(peakLevel: 0.08)
+                let sendA = await executor.perform(.send, session: g1)
+                ok = sendA == .sent && editor.returns == 1
+            }
+
+            // Gesture 2: Field B in the same process restores "明天发" after Return -> must NOT report .sent.
+            if ok {
+                editor.replayFocusedElementID = 999_990 // Field B
+                editor.hasPostedReturn = false
+                editor.content = "别的内容"
+                editor.tail = ""
+                editor.selection = NSRange(location: editor.content.utf16.count, length: 0)
+                editor.emptyHintAfterReturn = draft
+                if case .ready(let g2) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                    let sendB = await executor.perform(.send, session: g2)
+                    ok = sendB == .sendUnconfirmed && editor.returns == 2
+                } else { ok = false }
+            }
+
+            // Gesture 3: Field B holding real draft "明天发" at caret 0:0 still retries swallowed Return.
+            if ok {
+                editor.hasPostedReturn = false
+                editor.emptyHintAfterReturn = nil
+                editor.content = draft
+                editor.tail = ""
+                editor.selection = NSRange(location: 0, length: 0)
+                editor.swallowNextReturn = true
+                if case .ready(let g3) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                    let sendRealDraft = await executor.perform(.send, session: g3)
+                    ok = sendRealDraft == .sent && editor.returns == 4
+                } else { ok = false }
+            }
+
+            // Gesture 4: back to Field A holding "明天发" at caret 0:0 -> still treated as Field A's empty hint.
+            if ok {
+                editor.replayFocusedElementID = 999_992 // Field A
+                editor.hasPostedReturn = false
+                editor.emptyHintAfterReturn = draft
+                editor.content = draft
+                editor.tail = ""
+                editor.selection = NSRange(location: 0, length: 0)
+                editor.swallowNextReturn = true
+                if case .ready(let g4) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                    let emptyA = await executor.perform(.send, session: g4)
+                    ok = emptyA == .sendUnconfirmed && editor.returns == 5
+                } else { ok = false }
+            }
+
+            // Gesture 5: single-gesture send on Field C with only 1 readable 0:0 sample must neither confirm nor learn.
+            let draftC = "草稿待发"
+            if ok {
+                editor.replayFocusedElementID = 999_988 // Field C
+                editor.hasPostedReturn = false
+                editor.swallowNextReturn = false
+                editor.content = draftC
+                editor.tail = ""
+                editor.selection = NSRange(location: 0, length: 0)
+                editor.postReturnSelectionReadableLimit = 1
+                if case .ready(let g5) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    editor.content = "新消息"
+                    editor.selection = NSRange(location: editor.content.utf16.count, length: 0)
+                    editor.emptyHintAfterReturn = draftC
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.08)
+                    let sendC = await executor.perform(.send, session: g5)
+                    ok = sendC == .sendUnconfirmed && editor.returns == 6
+                } else { ok = false }
+            }
+
+            // Gesture 6: verify draftC was not learned on Field C (swallowed Return still retries).
+            if ok {
+                editor.hasPostedReturn = false
+                editor.postReturnSelectionReadableLimit = nil
+                editor.emptyHintAfterReturn = nil
+                editor.content = draftC
+                editor.tail = ""
+                editor.selection = NSRange(location: 0, length: 0)
+                editor.swallowNextReturn = true
+                if case .ready(let g6) = await executor.beginSession(
+                    cancellationToken: OperationCancellationToken(), target: nil, reserveInlineDraft: false, onTargetInvalidated: {}
+                ) {
+                    GestureSpeechActivity.shared.beginGesture()
+                    GestureSpeechActivity.shared.recordCapture(peakLevel: 0.002)
+                    let retryC = await executor.perform(.send, session: g6)
+                    ok = retryC == .sent && editor.returns == 8
+                } else { ok = false }
+            }
+            record(66, ok, editor)
         }
         rows.append(contentsOf: await noTargetHintRows())
         for row in rows { print("REPLAY number=\(row.number) result=\(row.passed ? "pass" : "fail") caret=\(row.caret) writes=\(row.writes)") }

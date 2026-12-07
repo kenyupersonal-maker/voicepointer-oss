@@ -138,6 +138,175 @@ enum InlineDraftClipboardChecks {
             expect(board.changeCount == copiedCount && board.string(forType: .string) == "user copy midway" &&
                    !transfer.restore(id: nextLease), "midway copy survives without restoration or another borrow")
         } catch { failures.append("L1 fixture lease unavailable") }
+
+        // Bounded off-main-thread snapshot: preserves normal contents, rejects promise/heavy types before read,
+        // and times out without wedging the main thread or piling up concurrent snapshot work.
+        do {
+            copy("bounded original")
+            let lease = try await transfer.reserveDraftBounded(expectedChangeCount: board.changeCount)
+            try transfer.updateDraft(text: "draft write", id: lease)
+            expect(transfer.restore(id: lease) && board.string(forType: .string) == "bounded original",
+                   "bounded reserveDraft restores normal text")
+
+            let beginLease = try await transfer.beginBounded(text: "final paste")
+            expect(board.string(forType: .string) == "final paste", "bounded begin writes text")
+            expect(transfer.restore(id: beginLease) && board.string(forType: .string) == "bounded original",
+                   "bounded begin restores normal text")
+
+            // File-promise pasteboard types fail closed on speculative draft reservation,
+            // while fast-readable promise items still succeed and restore on final `beginBounded`.
+            let promiseItem = NSPasteboardItem()
+            _ = promiseItem.setString("kept text", forType: .string)
+            _ = promiseItem.setData(Data([1, 2, 3]), forType: .init("com.apple.pasteboard.promised-file-content-type"))
+            _ = board.clearContents()
+            _ = board.writeObjects([promiseItem])
+            let promiseCount = board.changeCount
+            do {
+                _ = try await transfer.reserveDraftBounded(expectedChangeCount: promiseCount)
+                failures.append("L1 promise type must be rejected on speculative draft")
+            } catch {
+                expect(board.changeCount == promiseCount, "rejected promise type leaves board untouched")
+            }
+            let promiseFinalLease = try await transfer.beginBounded(text: "final over fast promise")
+            expect(board.string(forType: .string) == "final over fast promise", "final bounded paste works over fast promise")
+            expect(transfer.restore(id: promiseFinalLease) && board.string(forType: .string) == "kept text",
+                   "final bounded paste restores fast promise board")
+
+            // Heavy uncompressed TIFF fails closed on speculative draft reservation, leaving board untouched.
+            let tiffItem = NSPasteboardItem()
+            _ = tiffItem.setData(Data([0x49, 0x49, 0x2A, 0x00]), forType: .tiff)
+            _ = board.clearContents()
+            _ = board.writeObjects([tiffItem])
+            let tiffCount = board.changeCount
+            do {
+                _ = try await transfer.reserveDraftBounded(expectedChangeCount: tiffCount)
+                failures.append("L1 heavy tiff type must fail closed on speculative draft")
+            } catch {
+                expect(board.changeCount == tiffCount, "rejected tiff type leaves board untouched")
+            }
+
+            // Two slow background snapshots wedged simultaneously still reject duplicate reads on each
+            // wedged generation, yet allow a 3rd fresh plain-text user copy to succeed immediately.
+            copy("slow provider fixture 1")
+            let wedgedCount1 = board.changeCount
+            let gate1 = DispatchSemaphore(value: 0)
+            let reader1Finished = OperationCancellationToken()
+            let gate2 = DispatchSemaphore(value: 0)
+            let reader2Finished = OperationCancellationToken()
+            transfer.snapshotReaderForTesting = { _, expectedCount, _ in
+                if expectedCount == wedgedCount1 {
+                    _ = gate1.wait(timeout: .now() + .seconds(2))
+                    reader1Finished.cancel()
+                    return .success([[("public.utf8-plain-text", Data("slow provider fixture 1".utf8))]])
+                }
+                return .success([[("public.utf8-plain-text", Data("fresh user copy".utf8))]])
+            }
+            let started = ProcessInfo.processInfo.systemUptime
+            do {
+                _ = try await transfer.reserveDraftBounded(expectedChangeCount: wedgedCount1, timeoutNanoseconds: 40_000_000)
+                failures.append("L1 slow reader 1 must time out")
+            } catch {
+                let elapsed = ProcessInfo.processInfo.systemUptime - started
+                expect(elapsed < 0.35, "timeout returns promptly without hanging main thread")
+            }
+            let secondStarted = ProcessInfo.processInfo.systemUptime
+            do {
+                _ = try await transfer.reserveDraftBounded(expectedChangeCount: wedgedCount1, timeoutNanoseconds: 200_000_000)
+                failures.append("L1 overlapping snapshot on same wedged generation must fail fast")
+            } catch {
+                let elapsed = ProcessInfo.processInfo.systemUptime - secondStarted
+                expect(elapsed < 0.05, "overlapping snapshot on same wedged generation fails fast")
+            }
+            // Wedge a second distinct pasteboard generation as well.
+            copy("slow provider fixture 2")
+            let wedgedCount2 = board.changeCount
+            transfer.snapshotReaderForTesting = { _, expectedCount, _ in
+                if expectedCount == wedgedCount2 {
+                    _ = gate2.wait(timeout: .now() + .seconds(2))
+                    reader2Finished.cancel()
+                    return .success([[("public.utf8-plain-text", Data("slow provider fixture 2".utf8))]])
+                }
+                return .success([[("public.utf8-plain-text", Data("fresh user copy".utf8))]])
+            }
+            do {
+                _ = try await transfer.reserveDraftBounded(expectedChangeCount: wedgedCount2, timeoutNanoseconds: 40_000_000)
+                failures.append("L1 slow reader 2 must time out")
+            } catch {}
+            // User copies fresh plain text while two old generations are still wedged: final paste succeeds immediately.
+            copy("fresh user copy")
+            let freshLease = try await transfer.beginBounded(text: "delivered over fresh copy")
+            expect(board.string(forType: .string) == "delivered over fresh copy",
+                   "fresh user copy succeeds while two old wedged reads are still in flight")
+            expect(transfer.restore(id: freshLease) && board.string(forType: .string) == "fresh user copy",
+                   "fresh user copy restores cleanly")
+
+            gate1.signal()
+            gate2.signal()
+            expect(await waitUntil({ reader1Finished.isCancelled && reader2Finished.isCancelled }),
+                   "slow readers release once unblocked")
+            try? await Task.sleep(for: .milliseconds(20))
+
+            // Session cancellation during background snapshot never mutates the clipboard.
+            copy("cancel guard clipboard")
+            let cancelCount = board.changeCount
+            let sessionCancel = OperationCancellationToken()
+            transfer.snapshotReaderForTesting = { _, _, _ in
+                sessionCancel.cancel()
+                return .success([[("public.utf8-plain-text", Data("cancel guard clipboard".utf8))]])
+            }
+            do {
+                _ = try await transfer.beginBounded(text: "must not write", cancellationToken: sessionCancel)
+                failures.append("L1 cancelled session must not write clipboard")
+            } catch {
+                expect(board.changeCount == cancelCount && board.string(forType: .string) == "cancel guard clipboard",
+                       "cancelled session leaves clipboard completely unmutated")
+            }
+            // Deadline expiring AFTER snapshot read (during restoration item rebuild, right before first write)
+            // must still abort without mutating the clipboard.
+            transfer.snapshotReaderForTesting = { _, _, _ in
+                .success([[("public.utf8-plain-text", Data("cancel guard clipboard".utf8))]])
+            }
+            transfer.beforeFirstWriteCheckForTesting = {
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+            let tightDeadline = DispatchTime.now().uptimeNanoseconds + 10_000_000
+            do {
+                _ = try await transfer.beginBounded(text: "must not write past rebuild deadline", deadline: tightDeadline)
+                failures.append("L1 deadline crossed during snapshot rebuild must not write clipboard")
+            } catch {
+                expect(board.changeCount == cancelCount && board.string(forType: .string) == "cancel guard clipboard",
+                       "deadline crossed during snapshot rebuild leaves clipboard completely unmutated")
+            }
+            // Cancellation arriving AFTER snapshot read (right before first write) also leaves clipboard unmutated.
+            let lateCancel = OperationCancellationToken()
+            transfer.beforeFirstWriteCheckForTesting = {
+                lateCancel.cancel()
+            }
+            do {
+                _ = try await transfer.beginBounded(text: "must not write on late cancel", cancellationToken: lateCancel)
+                failures.append("L1 late cancellation before first write must not write clipboard")
+            } catch {
+                expect(board.changeCount == cancelCount && board.string(forType: .string) == "cancel guard clipboard",
+                       "late cancellation before first write leaves clipboard completely unmutated")
+            }
+            transfer.beforeFirstWriteCheckForTesting = nil
+            // Expired deadline also refuses before any clipboard write.
+            transfer.snapshotReaderForTesting = nil
+            do {
+                _ = try await transfer.beginBounded(text: "must not write expired", deadline: DispatchTime.now().uptimeNanoseconds)
+                failures.append("L1 expired deadline must not write clipboard")
+            } catch {
+                expect(board.changeCount == cancelCount && board.string(forType: .string) == "cancel guard clipboard",
+                       "expired deadline leaves clipboard completely unmutated")
+            }
+
+            let recovered = try await transfer.reserveDraftBounded(expectedChangeCount: board.changeCount)
+            expect(transfer.restore(id: recovered), "recovers once wedged snapshot finishes")
+        } catch {
+            transfer.snapshotReaderForTesting = nil
+            transfer.beforeFirstWriteCheckForTesting = nil
+            failures.append("L1 bounded snapshot checks failed unexpectedly")
+        }
         return failures
     }
 }

@@ -133,9 +133,11 @@ public enum SpeechFailureDiagnostics {
     /// Any unknown or arbitrary string collapses to the generic failure code.
     public static func safeCode(_ code: String) -> String {
         if openAICodes.contains(code) || isIntlCode(code) { return code }
+        if let mapped = doubaoCodeMappings[code] { return mapped }
         if let mapped = workerCodeMappings[code] { return mapped }
         if wireCodes.contains(code)
             || workerCodeMappings.values.contains(code)
+            || doubaoCodes.contains(code)
             || workerCodes.contains(code)
             || clientCodes.contains(code)
             || credentialCodes.contains(code)
@@ -180,6 +182,14 @@ public enum SpeechFailureDiagnostics {
         }
 
         if let ali = aliDiagnostic(for: error) { return ali.code.rawValue }
+
+        if let doubao = error as? DoubaoBackendError {
+            switch doubao {
+            case .busy, .blocked: return "DOUBAO_SHORTCUT_BUSY"
+            case .unsupportedMode: return "DOUBAO_UNSUPPORTED_MODE"
+            case .cancelled: return "GROQ_CANCELLED"
+            }
+        }
 
         // GroqBackendError.invalid and foreign/unknown errors stay generic —
         // never mislabeled, never carrying arbitrary payload.
@@ -232,7 +242,7 @@ public enum SpeechFailureDiagnostics {
         case "LINE_WORKER_LAUNCH", "LINE_WORKER_IO", "LINE_WORKER_CLOSED",
              "LINE_WORKER_BUSY", "LINE_WORKER_INVALID", "LINE_WORKER_OVERSIZE":
             return "本地识别进程异常，请重试"
-        case "GROQ_CLEANUP":
+        case "GROQ_CLEANUP", "DOUBAO_SHORTCUT_ACQUIRE_FAILED", "DOUBAO_SHORTCUT_RELEASE_FAILED", "DOUBAO_SHORTCUT_BUSY":
             return "上一轮还在结束，请稍后再试"
         case "GROQ_CANCELLED":
             return "已取消语音识别"
@@ -329,10 +339,13 @@ public enum SpeechFailureDiagnostics {
         }
     }
     public static func code(_ raw: String, provider: OnlineAPIProvider) -> String {
-        if microphoneCodes.contains(raw) || localCodes.contains(raw) { return raw }
-        if provider == .openai { return openAICode(safeCode(raw)) }
-        if provider == .aliyunIntl, AliCode(rawValue: raw) != nil { return raw.replacingOccurrences(of: "ALI_", with: "ALI_INTL_", range: raw.startIndex..<raw.index(raw.startIndex, offsetBy: 4)) }
-        return safeCode(raw)
+        let normalized = doubaoCodeMappings[raw] ?? raw
+        if microphoneCodes.contains(normalized) || localCodes.contains(normalized) || doubaoCodes.contains(normalized) {
+            return normalized
+        }
+        if provider == .openai { return openAICode(safeCode(normalized)) }
+        if provider == .aliyunIntl, AliCode(rawValue: normalized) != nil { return normalized.replacingOccurrences(of: "ALI_", with: "ALI_INTL_", range: normalized.startIndex..<normalized.index(normalized.startIndex, offsetBy: 4)) }
+        return safeCode(normalized)
     }
     private static func isIntlCode(_ code: String) -> Bool {
         code.hasPrefix("ALI_INTL_") && AliCode(rawValue: "ALI_" + code.dropFirst(9)) != nil
@@ -373,6 +386,14 @@ public enum SpeechFailureDiagnostics {
     /// "用于增强本地识别": the one failure the hybrid backend reports itself (`HybridFinalSelector.incompleteCode`),
     /// when neither recognizer had a final text in time. Any other failure it forwards is the local branch's own.
     /// A literal, so this file needs no other file to build; the self-test pins it to the selector's constant.
+    private static let doubaoCodeMappings: [String: String] = [
+        "shortcut_acquire_failed": "DOUBAO_SHORTCUT_ACQUIRE_FAILED",
+        "shortcut_release_failed": "DOUBAO_SHORTCUT_RELEASE_FAILED",
+    ]
+    private static let doubaoCodes: Set<String> = [
+        "DOUBAO_SHORTCUT_ACQUIRE_FAILED", "DOUBAO_SHORTCUT_RELEASE_FAILED",
+        "DOUBAO_SHORTCUT_BUSY", "DOUBAO_UNSUPPORTED_MODE",
+    ]
     private static let hybridCodes: Set<String> = ["HYBRID_FINAL_INCOMPLETE"]
     private static let microphoneCodes: Set<String> = ["MICROPHONE_NO_SOUND", "MICROPHONE_NO_CALLBACKS", "AUDIO_ROUTE_CHANGED", "AUDIO_ROUTE_REOPEN_FAILED", "INPUT_DEVICE_SELECTION_FAILED", "INPUT_DEVICE_FORMAT_UNAVAILABLE", "INPUT_DEVICE_UNAVAILABLE"]
     private static let localCodes: Set<String> = ["LOCAL_START_FAILED", "LOCAL_CAPTURE_FAILED", "LOCAL_INFERENCE_FAILED", "LOCAL_ALREADY_STARTED", "LOCAL_UNSUPPORTED_MODE", "LOCAL_CATALOG_UNAVAILABLE", "LOCAL_UNKNOWN_ROUTE", "LOCAL_APPLE_ROUTE_REFUSED", "LOCAL_MODEL_FILES_MISSING", "LOCAL_LANGUAGE_UNSUPPORTED", "LOCAL_MIC_PERMISSION_DENIED"]

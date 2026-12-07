@@ -447,8 +447,11 @@ public enum VoiceIssuePresentationPolicy {
         case "LINE_WORKER_LAUNCH", "LINE_WORKER_IO", "LINE_WORKER_CLOSED",
              "LINE_WORKER_BUSY", "LINE_WORKER_INVALID", "LINE_WORKER_OVERSIZE":
             return resolve(code: .localWorkerFailed, stage: .backend, safeAction: .retryManually)
-        case "GROQ_CLEANUP", "GROQ_CLIENT_CLEANUP":
+        case "GROQ_CLEANUP", "GROQ_CLIENT_CLEANUP",
+             "DOUBAO_SHORTCUT_ACQUIRE_FAILED", "DOUBAO_SHORTCUT_RELEASE_FAILED", "DOUBAO_SHORTCUT_BUSY":
             return resolve(code: .dictationResourceBusy, stage: .resourceRelease, safeAction: .retryManually)
+        case "DOUBAO_UNSUPPORTED_MODE":
+            return resolve(code: .configurationInvalid, stage: .preparation, safeAction: .openSettings)
         case "GROQ_CANCELLED":
             return resolve(code: .explicitCancellation, stage: .backend, safeAction: .none)
         case "HYBRID_FINAL_INCOMPLETE":

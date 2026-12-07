@@ -1153,7 +1153,8 @@ final class VoicePointerApplication: NSObject, NSApplicationDelegate, NSMenuDele
                 token.cancel()
                 return
             }
-            MainHangStateStore.shared.setRouteID(providerSettingsController.store.value.selection.routeID)
+            let hangSelection = providerSettingsController.store.value.selection
+            MainHangStateStore.shared.setRouteID(hangSelection.mode == .doubao ? "doubao" : hangSelection.routeID)
             MainHangStateStore.shared.setTargetBundleID(lastForegroundBundleID)
             InputDeviceRuntime.shared.beginIntent()
             MicrophoneLevelMonitor.usesRecognizerBus = providerSettingsController.store.value.selection.mode != .doubao

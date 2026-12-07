@@ -649,6 +649,7 @@ public final class VoicePointerCoordinator {
         } else {
         startResult = await composerActionExecutor.beginSession(
             cancellationToken: deliveryToken, target: result.target,
+            reserveInlineDraft: isNative,
             onTargetInvalidated: { [weak self] in
                 guard !isNative else { return }
                 safety.invalidate(token: token)
@@ -996,7 +997,9 @@ public final class VoicePointerCoordinator {
                         }
                     case .failed:
                         let rawCode = SpeechFailureDiagnostics.safeCode(event.errorCode ?? "unknown")
-                        let failureCode = self.sessionOnlineAPIConfiguration.map { SpeechFailureDiagnostics.code(rawCode, provider: $0.provider) } ?? rawCode
+                        let failureCode = snapshot.selection.mode == .voiceNative
+                            ? (self.sessionOnlineAPIConfiguration.map { SpeechFailureDiagnostics.code(rawCode, provider: $0.provider) } ?? rawCode)
+                            : rawCode
                         self.backendFailure = failureCode
                         if !(backend is HybridSpeechBackend), !(backend is CloudOnlyFallbackBackend) {
                             DictationHealthObservation.failure(snapshot.selection, code: failureCode)
@@ -1158,6 +1161,14 @@ public final class VoicePointerCoordinator {
             case .invalid: return "groqInvalid"
             case .permission: return "groqPermission"
             case .startFailed: return "groqStartFailed"
+            }
+        }
+        if let doubao = error as? DoubaoBackendError {
+            switch doubao {
+            case .busy: return "doubaoBusy"
+            case .blocked: return "doubaoBlocked"
+            case .unsupportedMode: return "doubaoUnsupportedMode"
+            case .cancelled: return "cancelled"
             }
         }
         return "unknown"

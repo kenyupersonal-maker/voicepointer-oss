@@ -196,6 +196,27 @@ enum VoiceIssuePresentationChecks {
                    "quota, debt and model failures do not suppress each other")
         }
 
+        // Doubao shortcut/busy failures never collapse into GROQ_TRANSCRIBE_FAILED or OPENAI_TRANSCRIBE_FAILED.
+        expect(SpeechFailureDiagnostics.safeCode("shortcut_acquire_failed") == "DOUBAO_SHORTCUT_ACQUIRE_FAILED",
+               "Doubao shortcut acquire maps to its own code")
+        expect(SpeechFailureDiagnostics.safeCode("shortcut_release_failed") == "DOUBAO_SHORTCUT_RELEASE_FAILED",
+               "Doubao shortcut release maps to its own code")
+        expect(SpeechFailureDiagnostics.code(for: DoubaoBackendError.busy) == "DOUBAO_SHORTCUT_BUSY",
+               "DoubaoBackendError.busy maps to DOUBAO_SHORTCUT_BUSY")
+        expect(SpeechFailureDiagnostics.code(for: DoubaoBackendError.blocked) == "DOUBAO_SHORTCUT_BUSY",
+               "DoubaoBackendError.blocked maps to DOUBAO_SHORTCUT_BUSY")
+        expect(SpeechFailureDiagnostics.code(for: DoubaoBackendError.unsupportedMode) == "DOUBAO_UNSUPPORTED_MODE",
+               "DoubaoBackendError.unsupportedMode maps to DOUBAO_UNSUPPORTED_MODE")
+        expect(SpeechFailureDiagnostics.code("shortcut_acquire_failed", provider: .openai) == "DOUBAO_SHORTCUT_ACQUIRE_FAILED",
+               "OpenAI provider setting never rewrites Doubao shortcut failure")
+        for code in ["shortcut_acquire_failed", "shortcut_release_failed", "DOUBAO_SHORTCUT_BUSY"] {
+            let shown = VoiceIssuePresentationPolicy.forBackendCode(code)
+            expect(shown.code == .dictationResourceBusy && shown.stage == .resourceRelease,
+                   "Doubao busy/shortcut failure presents as dictationResourceBusy (\(code))")
+        }
+        expect(VoiceIssuePresentationPolicy.forBackendCode("DOUBAO_UNSUPPORTED_MODE").code == .configurationInvalid,
+               "Doubao unsupported mode presents as configurationInvalid")
+
         return failures + runSettleTimeout()
     }
 }

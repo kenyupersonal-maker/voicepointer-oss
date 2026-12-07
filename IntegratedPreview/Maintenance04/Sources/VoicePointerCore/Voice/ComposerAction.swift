@@ -267,6 +267,7 @@ public protocol ComposerActionExecuting: Sendable {
     func beginSession(cancellationToken: OperationCancellationToken) async -> ComposerSessionStartResult
     func beginSession(cancellationToken: OperationCancellationToken, target: FrozenInputTarget?) async -> ComposerSessionStartResult
     func beginSession(cancellationToken: OperationCancellationToken, target: FrozenInputTarget?, onTargetInvalidated: @escaping @Sendable () -> Void) async -> ComposerSessionStartResult
+    func beginSession(cancellationToken: OperationCancellationToken, target: FrozenInputTarget?, reserveInlineDraft: Bool, onTargetInvalidated: @escaping @Sendable () -> Void) async -> ComposerSessionStartResult
     func perform(_ action: VoiceReleaseAction, session: ComposerActionSession?) async -> ComposerActionOutcome
     func hasCancelContent(session: ComposerActionSession?) async -> Bool
     func cancel(session: ComposerActionSession?)
@@ -276,6 +277,9 @@ public protocol ComposerActionExecuting: Sendable {
 public extension ComposerActionExecuting {
     func hasCancelContent(session: ComposerActionSession?) async -> Bool { false }
     func waitForPendingOperations() async {}
+    func beginSession(cancellationToken: OperationCancellationToken, target: FrozenInputTarget?, reserveInlineDraft: Bool, onTargetInvalidated: @escaping @Sendable () -> Void) async -> ComposerSessionStartResult {
+        await beginSession(cancellationToken: cancellationToken, target: target, onTargetInvalidated: onTargetInvalidated)
+    }
     func beginSession(cancellationToken: OperationCancellationToken, target: FrozenInputTarget?, onTargetInvalidated: @escaping @Sendable () -> Void) async -> ComposerSessionStartResult {
         await beginSession(cancellationToken: cancellationToken, target: target)
     }
@@ -420,7 +424,7 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
             defer { operationToken = nil; operationDeadline = .max }
             guard let s = session(matching: token), !s.isSecureField, isSessionActive(s), validate(s),
                   let document = sessionDocument(s), operationMayProceed else { return false }
-            return !isEffectivelyEmpty(document, processIdentifier: s.processIdentifier)
+            return !isEffectivelyEmpty(document, processIdentifier: s.processIdentifier, element: s.element)
         } ?? false
     }
     private struct Session {
@@ -491,6 +495,34 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
     /// Empty-state hints of hint-as-value composers (ChatGPT for Mac), per process; see `EmptyHintMemory`.
     /// AX-worker confined, like `activeSession`.
     private var hintMemory = EmptyHintMemory()
+    private struct ExternalHintCandidate {
+        let processIdentifier: pid_t
+        let element: AXUIElement
+        let text: String
+        let observedAt: UInt64
+    }
+    private struct PendingExternalHintWatch {
+        let processIdentifier: pid_t
+        let element: AXUIElement
+        let text: String
+        let selection: NSRange
+        let editingGeneration: UInt64
+        let observedAt: UInt64
+    }
+    private struct ElementHint {
+        let processIdentifier: pid_t
+        let element: AXUIElement
+        let text: String
+    }
+    private static let maxExternalHints = 16
+    /// Confirmed Doubao placeholders, kept strictly per `(pid, AXUIElement)` via `CFEqual` so a
+    /// placeholder learned in field A never leaks into field B of the same application.
+    private var externalHints: [ElementHint] = []
+    /// Unconfirmed Doubao placeholder sighting, bound strictly to the exact AX element so a draft
+    /// disappearing in field A can never affect field B in the same process.
+    private var externalHintCandidate: ExternalHintCandidate?
+    /// One-shot watch when Doubao has not committed within 250ms of Stop, checked on the next gesture in the same field.
+    private var pendingExternalHintWatch: PendingExternalHintWatch?
     private var chromiumCache: [String: Bool] = [:]
     private var diagnosedChromium: Set<String> = []
     /// Last confirmed write per input field, RAM only and AX-worker confined.
@@ -579,12 +611,19 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
         var reads = 0
         var allReadsOnQueue = true
 
+        private var currentElement: AXUIElement {
+            if let number = replay?.read("ReplayFocusedElementID") as? NSNumber {
+                return AXUIElementCreateApplication(pid_t(number.int32Value))
+            }
+            return element
+        }
+
         func copyAttribute(_ source: AXUIElement, _ attribute: CFString) -> CFTypeRef? {
             if CFEqual(source, application), attribute == kAXFocusedUIElementAttribute as CFString {
                 if replay?.read("ReplayNoFocusedElement") as? Bool == true { return nil }
-                return element
+                return currentElement
             }
-            guard CFEqual(source, element) else { return nil }
+            guard CFEqual(source, currentElement) else { return nil }
             if attribute == kAXRoleAttribute as CFString,
                replay?.read("ReplayRoleUnreadable") as? Bool == true { return nil }
             if let result = replay?.read(attribute as String) { return result }
@@ -606,27 +645,36 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
     }
 
     public func beginSession(cancellationToken: OperationCancellationToken, target: FrozenInputTarget?, onTargetInvalidated: @escaping @Sendable () -> Void) async -> ComposerSessionStartResult {
+        await beginSession(cancellationToken: cancellationToken, target: target, reserveInlineDraft: true, onTargetInvalidated: onTargetInvalidated)
+    }
+
+    public func beginSession(cancellationToken: OperationCancellationToken, target: FrozenInputTarget?, reserveInlineDraft: Bool, onTargetInvalidated: @escaping @Sendable () -> Void) async -> ComposerSessionStartResult {
         guard !cancellationToken.isCancelled else { return .cancelled }
         let deadline = DispatchTime.now().uptimeNanoseconds + 600_000_000
         let result = await axWorker.runBounded(nanoseconds: 600_000_000) { [self] in
-            await beginSessionOnWorker(cancellationToken: cancellationToken, target: target, deadline: deadline, onTargetInvalidated: onTargetInvalidated)
+            await beginSessionOnWorker(cancellationToken: cancellationToken, target: target, reserveInlineDraft: reserveInlineDraft, deadline: deadline, onTargetInvalidated: onTargetInvalidated)
         }
         guard let result else { cancellationToken.cancel(); return .timedOut }
         return result
     }
 
-    private func beginSessionOnWorker(cancellationToken: OperationCancellationToken, target: FrozenInputTarget?, deadline: UInt64, onTargetInvalidated: @escaping @Sendable () -> Void) async -> ComposerSessionStartResult {
+    private func beginSessionOnWorker(cancellationToken: OperationCancellationToken, target: FrozenInputTarget?, reserveInlineDraft: Bool, deadline: UInt64, onTargetInvalidated: @escaping @Sendable () -> Void) async -> ComposerSessionStartResult {
         operationToken = cancellationToken
         operationDeadline = deadline
         defer { operationToken = nil; operationDeadline = .max }
         guard !cancellationToken.isCancelled else { return .cancelled }
         if let previous = activeSession { await releaseInlineClipboard(previous) }
-        let clipboardStartCount = await clipboardTransfer.changeCount
+        let clipboardStartCount = reserveInlineDraft ? await clipboardTransfer.changeCount : nil
         let result = beginSessionSync(cancellationToken: cancellationToken, target: target, deadline: deadline, onTargetInvalidated: onTargetInvalidated)
         if case .ready(let token) = result, var current = session(matching: token),
+           reserveInlineDraft, let clipboardStartCount,
            current.chromium, !current.inlineFinalOnly {
             do {
-                current.inlineClipboardLease = try await clipboardTransfer.reserveDraft(expectedChangeCount: clipboardStartCount)
+                current.inlineClipboardLease = try await clipboardTransfer.reserveDraftBounded(
+                    expectedChangeCount: clipboardStartCount,
+                    cancellationToken: cancellationToken,
+                    deadline: deadline
+                )
                 current.snapshotMarker.mark() // Frozen route survives a later lost clipboard lease.
             } catch {
                 current.inlineFinalOnly = true
@@ -721,10 +769,31 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
         }
         // A composer whose empty state is a hint in AXValue (ChatGPT for Mac) drops the hint when text
         // arrives. Once that hint is recognized the field counts as empty, like a phantom line break.
+        if !secureField, let pending = pendingExternalHintWatch {
+            pendingExternalHintWatch = nil
+            if pending.processIdentifier == processIdentifier,
+               CFEqual(pending.element, focused),
+               DispatchTime.now().uptimeNanoseconds &- pending.observedAt <= Self.revisitWindowNanoseconds,
+               editingGeneration == pending.editingGeneration,
+               let value,
+               EmptyHintMemory.isExternalVanished(original: pending.text, selection: pending.selection, observed: value) {
+                externalHintCandidate = ExternalHintCandidate(
+                    processIdentifier: processIdentifier,
+                    element: focused,
+                    text: pending.text,
+                    observedAt: DispatchTime.now().uptimeNanoseconds
+                )
+                RuntimeTrace.record("composer doubao hint=vanishedLate")
+            }
+        }
         let bundleIdentifier = axQueueTestFixture?.replay?.bundleIdentifier ?? application?.bundleIdentifier
         let emptyHint = hintMemory.recognizesAtStart(
             value: value, selection: selection, processIdentifier: processIdentifier,
             bundleIdentifier: bundleIdentifier)
+            || (value.map {
+                EmptyHintMemory.isExternalHintCandidate(original: $0, selection: selection)
+                    && isKnownExternalHint($0, element: focused, processIdentifier: processIdentifier)
+            } ?? false)
         var candidate = Session(
             identifier: identifier,
             cancellationToken: cancellationToken,
@@ -842,7 +911,8 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
             sendUsedExtraQuiet = false
             RuntimeTrace.record("composer send expedited reason=emptySpeechRetry")
             let outcome = await sendCurrentInput(from: session, settledText: retry.value,
-                expectedEditingGeneration: retry.editingGeneration, requireDoubaoText: false)
+                expectedEditingGeneration: retry.editingGeneration, requireDoubaoText: false,
+                externalDictation: true)
             await finish(session)
             return outcome
         }
@@ -869,9 +939,9 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
                session.releaseTiming.elapsedMilliseconds() >= 3_000,
                isSessionActive(session), validate(session), !focusMovedBeforeReturn(session),
                let original = session.originalText,
-               session.phantomEmpty || isEffectivelyEmpty(original, processIdentifier: session.processIdentifier),
+               session.phantomEmpty || isEffectivelyEmpty(original, processIdentifier: session.processIdentifier, element: session.element),
                let value = composerText(session.element),
-               isEffectivelyEmpty(value, processIdentifier: session.processIdentifier),
+               isEffectivelyEmpty(value, processIdentifier: session.processIdentifier, element: session.element),
                editingIntentClock.snapshot() == session.editingGeneration, operationMayProceed {
                 emptySpeechSendRetry = EmptySpeechSendRetry(nextSessionIdentifier: nextIdentifier &+ 1,
                     processIdentifier: session.processIdentifier,
@@ -890,7 +960,7 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
                 // Some attachment-only editors expose no AXValue at all.
                 // After the bounded settle window, honor the explicit Send
                 // gesture if the exact original target still owns focus.
-                let outcome = await sendCurrentInput(from: session, settledText: nil)
+                let outcome = await sendCurrentInput(from: session, settledText: nil, externalDictation: true)
                 await finish(session)
                 return outcome
             }
@@ -919,7 +989,8 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
                 return result
             }
             outcome = await sendCurrentInput(from: session, settledText: settledText,
-                                            retryIfSwallowed: true, requireDoubaoText: requireDoubaoText)
+                                            retryIfSwallowed: true, requireDoubaoText: requireDoubaoText,
+                                            externalDictation: true)
         case .cancel:
             guard let settledText else {
                 cancel(session: token)
@@ -1127,7 +1198,11 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
 
         let lease: UUID
         do {
-            lease = try await clipboardTransfer.begin(text: text)
+            lease = try await clipboardTransfer.beginBounded(
+                text: text,
+                cancellationToken: session.cancellationToken,
+                deadline: operationDeadline
+            )
         } catch {
             return .deliveryFailed
         }
@@ -1378,7 +1453,7 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
             fieldChanged: landed, heard: heard, transcriptUTF16: transcriptUTF16)
         let armMatch = clearArmMatch(session, text: text, now: DispatchTime.now().uptimeNanoseconds)
         let armed = armMatch == .matched
-        let empty = isEffectivelyEmpty(text, processIdentifier: pid)
+        let empty = isEffectivelyEmpty(text, processIdentifier: pid, element: session.element)
         let plan = ClearSwipePolicy.plan(evidence: evidence, armed: armed, fieldIsEmpty: empty)
         RuntimeTrace.record(
             "composer downSwipe plan=\(plan) evidence=\(evidence) heard=\(heard) armed=\(armed) " +
@@ -1431,10 +1506,30 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
         clearArm = TargetBoundClearArm(receipt: receipt, element: session.element, window: session.window)
     }
 
+    private func knownExternalHint(for element: AXUIElement, processIdentifier: pid_t) -> String? {
+        externalHints.first(where: { $0.processIdentifier == processIdentifier && CFEqual($0.element, element) })?.text
+    }
+
+    private func isKnownExternalHint(_ text: String, element: AXUIElement, processIdentifier: pid_t) -> Bool {
+        knownExternalHint(for: element, processIdentifier: processIdentifier) == text
+    }
+
+    private func learnExternalHint(_ hint: String, element: AXUIElement, processIdentifier: pid_t) {
+        guard hint.utf16.count <= EmptyHintMemory.maximumHintUTF16, !ComposerTextNormalizer.isBlank(hint) else { return }
+        if let index = externalHints.firstIndex(where: { $0.processIdentifier == processIdentifier && CFEqual($0.element, element) }) {
+            externalHints[index] = ElementHint(processIdentifier: processIdentifier, element: element, text: hint)
+            return
+        }
+        if externalHints.count >= Self.maxExternalHints { externalHints.removeFirst() }
+        externalHints.append(ElementHint(processIdentifier: processIdentifier, element: element, text: hint))
+    }
+
     /// True when the text is only the field's empty state: nothing visible, or the hint this
-    /// process's composer showed after a confirmed send or clear.
-    private func isEffectivelyEmpty(_ text: String, processIdentifier: pid_t) -> Bool {
-        ComposerTextNormalizer.isBlank(text) || hintMemory.isKnown(text, processIdentifier: processIdentifier)
+    /// composer showed after a confirmed send or clear.
+    private func isEffectivelyEmpty(_ text: String, processIdentifier: pid_t, element: AXUIElement? = nil) -> Bool {
+        ComposerTextNormalizer.isBlank(text)
+            || hintMemory.isKnown(text, processIdentifier: processIdentifier)
+            || (element.map { isKnownExternalHint(text, element: $0, processIdentifier: processIdentifier) } ?? false)
     }
 
     /// One native Undo, then a look at the field so the result can be told apart: restored to how the
@@ -1507,7 +1602,7 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
             do { try await Task.sleep(for: .milliseconds(50)) } catch { return .targetChanged }
             guard isSessionActive(session) else { return .targetChanged }
             guard let text = composerText(session.element) else { continue }
-            if isEffectivelyEmpty(text, processIdentifier: session.processIdentifier) {
+            if isEffectivelyEmpty(text, processIdentifier: session.processIdentifier, element: session.element) {
                 RuntimeTrace.record("composer clear confirmed clearedUTF16=\(length)")
                 return .clearedCurrentInput
             }
@@ -1642,10 +1737,10 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
                 if firstSampleDecision == nil &&
                     releaseElapsed >= DoubaoExternalSendPolicy.firstSampleMilliseconds {
                     let originalEmpty = session.phantomEmpty || (session.originalText.map {
-                        isEffectivelyEmpty($0, processIdentifier: session.processIdentifier)
+                        isEffectivelyEmpty($0, processIdentifier: session.processIdentifier, element: session.element)
                     } ?? true)
                     let firstEmpty = currentValue.map {
-                        isEffectivelyEmpty($0, processIdentifier: session.processIdentifier)
+                        isEffectivelyEmpty($0, processIdentifier: session.processIdentifier, element: session.element)
                     } ?? true
                     let selected = DoubaoExternalSendPolicy.decide(
                         original: session.originalText, firstAfterRelease: currentValue,
@@ -1675,7 +1770,7 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
                 case .unchangedNonempty, .emptyUnchanged:
                     let stillUnchanged = firstSampleDecision == .emptyUnchanged
                         ? (currentValue.map {
-                            isEffectivelyEmpty($0, processIdentifier: session.processIdentifier)
+                            isEffectivelyEmpty($0, processIdentifier: session.processIdentifier, element: session.element)
                         } ?? true)
                         : currentValue == session.originalText
                     if stillUnchanged {
@@ -1693,7 +1788,7 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
                     firstSampleDecision = .useOriginalSettle
                 case .waitForSpeechText:
                     let landed = currentValue.map {
-                        !isEffectivelyEmpty($0, processIdentifier: session.processIdentifier)
+                        !isEffectivelyEmpty($0, processIdentifier: session.processIdentifier, element: session.element)
                     } ?? false
                     // Never accept the first observed landing after release+3000ms,
                     // even if that first readable sample happens to contain text.
@@ -1731,7 +1826,7 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
             let elapsed = session.releaseTiming.elapsedMilliseconds()
             if elapsed >= 0 {
                 let maximum = session.originalText.map {
-                    isEffectivelyEmpty($0, processIdentifier: session.processIdentifier)
+                    isEffectivelyEmpty($0, processIdentifier: session.processIdentifier, element: session.element)
                 } == true ? 3_000 : 4_000
                 RuntimeTrace.record("composer send waitForText ms=\(min(elapsed, maximum)) result=timeout")
                 return .noTextLanded
@@ -1746,7 +1841,8 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
         from session: Session, settledText: String?,
         expectedEditingGeneration: UInt64? = nil,
         retryIfSwallowed: Bool = false,
-        requireDoubaoText: Bool = false
+        requireDoubaoText: Bool = false,
+        externalDictation: Bool = false
     ) async -> ComposerActionOutcome {
         var firstReturnAt: UInt64?
         var confirmedAt: UInt64?
@@ -1791,7 +1887,7 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
             valueBeforeReturn = composerText(session.element)
         }
         if requireDoubaoText && (valueBeforeReturn.map {
-            isEffectivelyEmpty($0, processIdentifier: session.processIdentifier)
+            isEffectivelyEmpty($0, processIdentifier: session.processIdentifier, element: session.element)
         } ?? true) {
             RuntimeTrace.record("composer send phase=emptyBeforeReturn submitted=false")
             return .doubaoTextTimeout
@@ -1805,7 +1901,7 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
         guard isSessionActive(session), validate(session) else { return beforeReturnInvalidOutcome(session) }
         if focusMovedBeforeReturn(session) { return .sendTargetChangedBeforeReturn }
         let observedNonemptyInput = valueBeforeReturn.map {
-            !isEffectivelyEmpty($0, processIdentifier: session.processIdentifier)
+            !isEffectivelyEmpty($0, processIdentifier: session.processIdentifier, element: session.element)
         } ?? false
         let blankBeforeReturn = valueBeforeReturn.map {
             ComposerTextNormalizer.isBlank($0) ? "true" : "false"
@@ -1845,7 +1941,8 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
             session,
             valueBeforeReturn: valueBeforeReturn,
             timeoutMilliseconds: 1_200,
-            onlyUnchanged: &onlyUnchanged
+            onlyUnchanged: &onlyUnchanged,
+            externalDictation: externalDictation
         )
         switch submissionSignal {
         case .confirmed, .unchanged, .changedNonempty, .textStillPresent, .clearUnstable:
@@ -1867,7 +1964,8 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
             if let retried = await retrySwallowedReturn(
                 session,
                 valueBeforeReturn: valueBeforeReturn,
-                expectedEditingGeneration: expectedEditingGeneration
+                expectedEditingGeneration: expectedEditingGeneration,
+                externalDictation: externalDictation
             ) {
                 observedNonemptySend = observedNonemptyInput && (retried == .sent || retried == .sendStillPresent)
                 retriedReturn = true
@@ -1917,7 +2015,8 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
     private func retrySwallowedReturn(
         _ session: Session,
         valueBeforeReturn: String?,
-        expectedEditingGeneration: UInt64?
+        expectedEditingGeneration: UInt64?,
+        externalDictation: Bool = false
     ) async -> ComposerActionOutcome? {
         do { try await Task.sleep(for: .milliseconds(150)) } catch { return nil }
         guard isSessionActive(session), validate(session),
@@ -1938,7 +2037,8 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
             session,
             valueBeforeReturn: valueBeforeReturn,
             timeoutMilliseconds: 1_200,
-            onlyUnchanged: &onlyUnchanged
+            onlyUnchanged: &onlyUnchanged,
+            externalDictation: externalDictation
         )
         if signal == .confirmed {
             RuntimeTrace.record("composer send confirmed attempt=retry")
@@ -1953,12 +2053,15 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
         _ session: Session,
         valueBeforeReturn: String?,
         timeoutMilliseconds: Int,
-        onlyUnchanged: inout Bool
+        onlyUnchanged: inout Bool,
+        externalDictation: Bool = false
     ) async -> SubmissionSignal {
         let sampleCount = max(1, timeoutMilliseconds / 100)
         let deadline = DispatchTime.now().uptimeNanoseconds +
             UInt64(timeoutMilliseconds) * 1_000_000
         var confirmedSamples = 0
+        var promotedExternalHint: String?
+        var promotedExternalHintSamples = 0
         var lastSignal: SubmissionSignal = .unreadable
         for _ in 0..<sampleCount {
             do { try await Task.sleep(for: .milliseconds(100)) }
@@ -1977,13 +2080,43 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
                 }
             }
             guard isSessionActive(session) else { return .sessionInactive }
-            lastSignal = submissionTransitionObserved(session, valueBeforeReturn: valueBeforeReturn)
+            var samplePromotedHint: String?
+            lastSignal = submissionTransitionObserved(
+                session,
+                valueBeforeReturn: valueBeforeReturn,
+                externalDictation: externalDictation,
+                promotedExternalHint: &samplePromotedHint
+            )
             if lastSignal != .unchanged { onlyUnchanged = false }
             if lastSignal == .confirmed {
                 confirmedSamples += 1
-                if confirmedSamples >= 2 { return .confirmed }
+                if let samplePromotedHint {
+                    if promotedExternalHint == samplePromotedHint {
+                        promotedExternalHintSamples += 1
+                    } else {
+                        promotedExternalHint = samplePromotedHint
+                        promotedExternalHintSamples = 1
+                    }
+                } else {
+                    promotedExternalHint = nil
+                    promotedExternalHintSamples = 0
+                }
+                if confirmedSamples >= 2 {
+                    if promotedExternalHintSamples >= 2, let hint = promotedExternalHint {
+                        if let candidate = externalHintCandidate,
+                           candidate.processIdentifier == session.processIdentifier,
+                           CFEqual(candidate.element, session.element) {
+                            externalHintCandidate = nil
+                        }
+                        learnExternalHint(hint, element: session.element, processIdentifier: session.processIdentifier)
+                        RuntimeTrace.record("composer send observation=rememberedEmptyHint")
+                    }
+                    return .confirmed
+                }
             } else {
                 confirmedSamples = 0
+                promotedExternalHint = nil
+                promotedExternalHintSamples = 0
             }
         }
         // A single empty snapshot at the deadline is not the two-sample
@@ -1993,7 +2126,9 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
 
     private func submissionTransitionObserved(
         _ session: Session,
-        valueBeforeReturn: String?
+        valueBeforeReturn: String?,
+        externalDictation: Bool,
+        promotedExternalHint: inout String?
     ) -> SubmissionSignal {
         guard (axQueueTestFixture?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier) == session.processIdentifier else {
             return .focusChanged
@@ -2012,7 +2147,8 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
         let currentValue = stringAttribute(session.element, kAXValueAttribute as CFString)
         if let valueBeforeReturn {
             guard !valueBeforeReturn.isEmpty,
-                  !hintMemory.isKnown(valueBeforeReturn, processIdentifier: session.processIdentifier)
+                  !hintMemory.isKnown(valueBeforeReturn, processIdentifier: session.processIdentifier),
+                  !isKnownExternalHint(valueBeforeReturn, element: session.element, processIdentifier: session.processIdentifier)
             else { return .emptyBeforeReturn }
             if currentValue?.isEmpty == true { return .confirmed }
             // Electron composers often keep a lone newline or zero-width space after
@@ -2021,8 +2157,20 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
                !ComposerTextNormalizer.isBlank(valueBeforeReturn) {
                 return .confirmed
             }
+            // Already-learned same-element Doubao placeholder: checked before process-wide
+            // `returnedToEmptyHint` so an element-scoped hint stays element-scoped on later sends.
+            if let currentValue,
+               currentValue != valueBeforeReturn,
+               !valueBeforeReturn.contains(currentValue),
+               isKnownExternalHint(currentValue, element: session.element, processIdentifier: session.processIdentifier),
+               rangeAttribute(session.element, kAXSelectedTextRangeAttribute as CFString) == NSRange(location: 0, length: 0) {
+                RuntimeTrace.record("composer send observation=rememberedEmptyHint")
+                return .confirmed
+            }
             // A hint-as-value composer (ChatGPT for Mac) goes back to the hint it showed
-            // before dictation; see `returnedToEmptyHint`.
+            // before dictation; see `returnedToEmptyHint`. For external dictation (Doubao), keep
+            // learning strictly element-scoped and require two consecutive readable caret-0:0
+            // samples via `promotedExternalHint` so single-gesture sends never leak across fields.
             if let currentValue,
                ComposerTextNormalizer.returnedToEmptyHint(
                    original: session.originalText,
@@ -2030,9 +2178,16 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
                    valueBeforeReturn: valueBeforeReturn,
                    current: currentValue
                ) {
-                RuntimeTrace.record("composer send observation=returnedToEmptyHint")
-                hintMemory.learn(currentValue, processIdentifier: session.processIdentifier)
-                return .confirmed
+                if externalDictation {
+                    if rangeAttribute(session.element, kAXSelectedTextRangeAttribute as CFString) == NSRange(location: 0, length: 0) {
+                        promotedExternalHint = currentValue
+                        return .confirmed
+                    }
+                } else {
+                    RuntimeTrace.record("composer send observation=returnedToEmptyHint")
+                    hintMemory.learn(currentValue, processIdentifier: session.processIdentifier)
+                    return .confirmed
+                }
             }
             // The hint this app's composer is known to show, or one that vanished when an earlier
             // dictation landed and is back now (Ken dictates in one gesture and sends in the next).
@@ -2042,6 +2197,20 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
                    processIdentifier: session.processIdentifier, bundleIdentifier: session.bundleIdentifier
                ) {
                 RuntimeTrace.record("composer send observation=rememberedEmptyHint")
+                return .confirmed
+            }
+            // Unconfirmed same-element Doubao candidate: requires exact CFEqual element and readable
+            // caret at 0:0 across two consecutive confirmation samples before promotion.
+            if let currentValue,
+               let candidate = externalHintCandidate,
+               candidate.processIdentifier == session.processIdentifier,
+               CFEqual(candidate.element, session.element),
+               DispatchTime.now().uptimeNanoseconds &- candidate.observedAt <= Self.revisitWindowNanoseconds,
+               currentValue == candidate.text,
+               currentValue != valueBeforeReturn,
+               !valueBeforeReturn.contains(currentValue),
+               rangeAttribute(session.element, kAXSelectedTextRangeAttribute as CFString) == NSRange(location: 0, length: 0) {
+                promotedExternalHint = currentValue
                 return .confirmed
             }
             if let currentValue {
@@ -2093,13 +2262,38 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
                         guard !cancelled.isCancelled, let session = session(matching: token),
                               validate(session), editingIntentClock.snapshot() == session.editingGeneration,
                               let after = composerText(session.element) else { continuation.resume(returning: nil); return }
+                        guard operationMayProceed, activeSession?.identifier == session.identifier,
+                              editingIntentClock.snapshot() == session.editingGeneration else {
+                            continuation.resume(returning: nil); return
+                        }
                         let before = session.phantomEmpty ? "" : session.originalText
                         let selection = session.phantomEmpty ? NSRange(location: 0, length: 0) : session.originalSelection
                         guard let span = DoubaoReferenceDifference.span(before: before, selection: selection, after: after) else {
-                            continuation.resume(returning: nil); return
-                        }
-                        guard operationMayProceed, activeSession?.identifier == session.identifier,
-                              editingIntentClock.snapshot() == session.editingGeneration else {
+                            if !session.phantomEmpty,
+                               let original = session.originalText,
+                               let originalSelection = session.originalSelection,
+                               EmptyHintMemory.isExternalHintCandidate(original: original, selection: originalSelection) {
+                                let now = DispatchTime.now().uptimeNanoseconds
+                                if EmptyHintMemory.isExternalVanished(original: original, selection: originalSelection, observed: after) {
+                                    externalHintCandidate = ExternalHintCandidate(
+                                        processIdentifier: session.processIdentifier,
+                                        element: session.element,
+                                        text: original,
+                                        observedAt: now
+                                    )
+                                    pendingExternalHintWatch = nil
+                                    RuntimeTrace.record("composer doubao hint=vanished")
+                                } else if after == original {
+                                    pendingExternalHintWatch = PendingExternalHintWatch(
+                                        processIdentifier: session.processIdentifier,
+                                        element: session.element,
+                                        text: original,
+                                        selection: originalSelection,
+                                        editingGeneration: session.editingGeneration,
+                                        observedAt: now
+                                    )
+                                }
+                            }
                             continuation.resume(returning: nil); return
                         }
                         recordKept(session, path: "doubao", document: after, spanLocation: span.location,
@@ -2135,6 +2329,9 @@ public final class MacOSComposerActionExecutor: @unchecked Sendable, ComposerAct
         var emptyStates: [String] = []
         if session.phantomEmpty, let original = session.originalText, !original.isEmpty { emptyStates.append(original) }
         if let hint = hintMemory.knownHint(for: session.processIdentifier), !emptyStates.contains(hint) {
+            emptyStates.append(hint)
+        }
+        if let hint = knownExternalHint(for: session.element, processIdentifier: session.processIdentifier), !emptyStates.contains(hint) {
             emptyStates.append(hint)
         }
         // A hint seen for the first time, which vanished as the text arrived, is this field's empty state too.
@@ -2957,7 +3154,13 @@ extension MacOSComposerActionExecutor: InlineTranscriptDelivering {
     ) async -> InlineDraftUpdateOutcome {
         var lease: UUID?
         if !plan.text.isEmpty {
-            do { lease = try await clipboardTransfer.begin(text: plan.text) }
+            do {
+                lease = try await clipboardTransfer.beginBounded(
+                    text: plan.text,
+                    cancellationToken: s.cancellationToken,
+                    deadline: deadline
+                )
+            }
             catch {
                 draft.discardUnsubmitted(planID: plan.id)
                 s.inlineDraft = draft
@@ -3196,7 +3399,7 @@ extension MacOSComposerActionExecutor: InlineTranscriptDelivering {
             guard restored.utf16.elementsEqual(base.text.utf16) else {
                 // A readable, still nonempty editor is a visible failure;
                 // unreadable AX results remain unconfirmed, not asserted failures.
-                return isEffectivelyEmpty(restored, processIdentifier: s.processIdentifier) ? .cancelUnconfirmed : .unsafeToCancel
+                return isEffectivelyEmpty(restored, processIdentifier: s.processIdentifier, element: s.element) ? .cancelUnconfirmed : .unsafeToCancel
             }
             _ = setRangeAttribute(s.element, kAXSelectedTextRangeAttribute as CFString, range: base.selection)
             armClear(s, text: base.text)

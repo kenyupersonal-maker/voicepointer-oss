@@ -125,6 +125,39 @@ enum EmptyHintMemoryChecks {
 
         // The inline draft carries on from a document whose hint vanished with the first write.
         failures += checkTransaction()
+        failures += checkExternalVanished()
+        return failures
+    }
+
+    private static func checkExternalVanished() -> [String] {
+        var failures: [String] = []
+        func expect(_ condition: Bool, _ label: String) { if !condition { failures.append("empty hint external: \(label)") } }
+        let origin = NSRange(location: 0, length: 0)
+        let agentHubHint = "给房间发消息，支持 @claude / @codex / @agy，回车直接发送……"
+
+        expect(EmptyHintMemory.isExternalHintCandidate(original: agentHubHint, selection: origin),
+               "short caret-0:0 text qualifies as external candidate")
+        expect(EmptyHintMemory.isExternalVanished(original: agentHubHint, selection: origin, observed: "OK，我关掉了"),
+               "vanished caret-0:0 text is detected")
+
+        // Refusal cases: real drafts, non-zero caret/selection, blank or unchanged text.
+        let refusals: [(label: String, original: String?, selection: NSRange?, observed: String)] = [
+            ("real draft stayed after new text", agentHubHint, origin, "你好" + agentHubHint),
+            ("real draft stayed before new text", agentHubHint, origin, agentHubHint + "你好"),
+            ("unchanged field", agentHubHint, origin, agentHubHint),
+            ("blank observed", agentHubHint, origin, " \n "),
+            ("caret not at 0", agentHubHint, NSRange(location: 1, length: 0), "OK"),
+            ("selection non-empty", agentHubHint, NSRange(location: 0, length: 4), "OK"),
+            ("blank original", "\n", origin, "OK"),
+            ("original too long", String(repeating: "字", count: 201), origin, "OK"),
+            ("nil original", nil, origin, "OK"),
+            ("nil selection", agentHubHint, nil, "OK"),
+        ]
+        for item in refusals {
+            expect(!EmptyHintMemory.isExternalVanished(original: item.original, selection: item.selection,
+                                                       observed: item.observed),
+                   "refused: \(item.label)")
+        }
         return failures
     }
 

@@ -115,7 +115,7 @@ def _expect(condition: bool, label: str, failures: list[str]) -> None:
 def self_test() -> list[str]:
     failures: list[str] = []
     catalog = load_registry()
-    _expect(catalog.default == "0.5.105", "final candidate is default", failures)
+    _expect(catalog.default == "0.5.106", "final candidate is default", failures)
     historical_versions = {f"0.5.{patch}" for patch in range(52) if patch != 27}
     _expect(historical_versions.issubset(catalog.entries.keys()),
             "historical published versions retained", failures)
