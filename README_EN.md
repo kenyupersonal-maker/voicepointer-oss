@@ -4,9 +4,9 @@
 
 # VoicePointer (咻)
 
-**The most effortless voice input interaction on macOS — without touching your keyboard.**  
-Three-finger press the Trackpad (or two-finger press Magic Mouse) to speak.  
-Keep holding: **push up to send, release in place to review, pull down to undo.**
+**Zero-friction gesture voice input on macOS — built for Vibe Coding & laptop-only flow.**  
+Especially effortless on a MacBook with **no mouse needed**:  
+three-finger press the Trackpad (or two-finger press Magic Mouse) to speak — **push up to send, release in place to review, pull down to undo.**
 
 [简体中文](README.md) · [English](README_EN.md)
 
@@ -27,13 +27,13 @@ Keep holding: **push up to send, release in place to review, pull down to undo.*
 
 ---
 
-## Why This Interaction Changes Everything
+## Built for Vibe Coding — Especially Mouse-Free on a MacBook
 
-Almost every macOS dictation tool fights over ASR models and monthly subscriptions, while keeping the exact same clunky keyboard loop: **press hotkey → speak → wait for text → check focus → hit Enter → hit `Cmd+A` + `Delete` when you want to redo**.
+With Vibe Coding (Claude Code, Cursor, Codex, ChatGPT, agent workflows), most of your day is spent talking to AI rather than typing syntax by hand.
 
-When you're chatting with Claude, ChatGPT, Slack, or messaging apps all day, bouncing between keyboard shortcuts and your pointer breaks your flow.
+Yet almost every macOS dictation tool keeps the same clunky keyboard loop: **press hotkey → speak → wait for text → check focus → hit Enter → hit `Cmd+A` + `Delete` to redo**. On a laptop without a mouse, all those extra steps break your rhythm.
 
-**VoicePointer** folds the entire **speak → review → send → undo → clear** loop into the hand that is already resting on your Trackpad or Magic Mouse:
+**VoicePointer** collapses **speak → review → send → undo → clear** into a single effortless press-and-push right on your MacBook Trackpad (and Magic Mouse at your desk) — cutting out a huge amount of friction:
 
 | Device | Start Speaking | Push Up / Forward & Release | Release in Place | Pull Down / Back & Release |
 | :--- | :--- | :--- | :--- | :--- |
