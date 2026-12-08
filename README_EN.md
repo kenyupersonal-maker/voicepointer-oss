@@ -4,9 +4,10 @@
 
 # VoicePointer (咻)
 
-**Zero-friction gesture voice input on macOS — built for Vibe Coding & laptop-only flow.**  
-Especially effortless on a MacBook with **no mouse needed**:  
-three-finger press the Trackpad (or two-finger press Magic Mouse) to speak — **push up to send, release in place to review, pull down to undo.**
+**Zero-friction macOS gesture voice input — built for Vibe Coding & daily AI chat.**  
+Whether on a **Magic Mouse** at your desk or a **MacBook Trackpad** with no mouse at all:  
+**no typing, no hotkeys, no hitting Enter, no Cmd+A/Delete.**  
+Press to speak — **push forward to send, release in place to review, pull back to undo.**
 
 [简体中文](README.md) · [English](README_EN.md)
 
@@ -27,13 +28,16 @@ three-finger press the Trackpad (or two-finger press Magic Mouse) to speak — *
 
 ---
 
-## Built for Vibe Coding — Especially Mouse-Free on a MacBook
+## Why It Feels Effortless — On Both Magic Mouse and Trackpad
 
-With Vibe Coding (Claude Code, Cursor, Codex, ChatGPT, agent workflows), most of your day is spent talking to AI rather than typing syntax by hand.
+With Vibe Coding (Claude Code, Cursor, Codex, ChatGPT, agent workflows), most of your day is spent prompting AI rather than typing syntax by hand.
 
-Yet almost every macOS dictation tool keeps the same clunky keyboard loop: **press hotkey → speak → wait for text → check focus → hit Enter → hit `Cmd+A` + `Delete` to redo**. On a laptop without a mouse, all those extra steps break your rhythm.
+Yet almost every macOS dictation tool keeps the same clunky keyboard loop: **press hotkey → speak → wait for text → check focus → hit Enter → hit `Cmd+A` + `Delete` to redo**.
 
-**VoicePointer** collapses **speak → review → send → undo → clear** into a single effortless press-and-push right on your MacBook Trackpad (and Magic Mouse at your desk) — cutting out a huge amount of friction:
+**VoicePointer** collapses **speak → review → send → undo → clear** into one natural gesture on the device your hand is already resting on — cutting out keyboard trips completely:
+
+- **At your desk with Magic Mouse**: 2-finger press to speak, push the whole mouse forward to send, pull back to undo — one mouse gesture handles everything.
+- **On a MacBook with no mouse**: 3-finger press the Trackpad to speak, slide up to send, slide down to undo — effortless anywhere.
 
 | Device | Start Speaking | Push Up / Forward & Release | Release in Place | Pull Down / Back & Release |
 | :--- | :--- | :--- | :--- | :--- |
